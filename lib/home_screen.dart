@@ -18,11 +18,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   late final ObjectDetector _objectDetector;
   List<Map<String, dynamic>>? _detectionResults;
   final FlutterTts _flutterTts = FlutterTts();
-  String _lastSpokenLabel = '';
+
+  // Mengganti _lastSpokenLabel dengan List/Set untuk melacak grup obat terakhir
+  Set<String> _lastSpokenLabels = {};
   DateTime _lastSpokenTime = DateTime.now();
   bool _isDetecting = false;
 
-  // IMPROVEMENT: Menghapus kelas 'Belakang_Obat' yang sudah tidak relevan.
   final Map<String, Map<String, String>> _drugInfo = {
     'Cotrimoxazole': {
       'fungsi': 'Antibiotik untuk mengobati berbagai jenis infeksi bakteri.',
@@ -55,7 +56,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _objectDetector = ObjectDetector();
-    // Panggil fungsi inisialisasi secara berurutan
     _initialize();
   }
 
@@ -68,6 +68,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     await _flutterTts.setLanguage("id-ID");
     await _flutterTts.setSpeechRate(0.5);
     await _flutterTts.setPitch(1.0);
+    // PERBAIKAN 1: Menggunakan awaitSpeakCompletion alih-alih setAwaitOptions
+    await _flutterTts.awaitSpeakCompletion(true);
     debugPrint("TTS Initialized");
   }
 
@@ -111,7 +113,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _handleDetectionResults(results);
       }
     }).whenComplete(() {
-      // Pastikan _isDetecting di-set ke false setelah selesai, bahkan jika ada error
       if (mounted) {
         setState(() {
           _isDetecting = false;
@@ -122,52 +123,79 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   void _handleDetectionResults(List<Map<String, dynamic>>? results) {
     if (results == null || results.isEmpty) {
-      // IMPROVEMENT: Hentikan suara jika tidak ada objek terdeteksi
-      // Ini mencegah TTS terus mengulang nama obat terakhir saat obat sudah tidak ada di frame
-      if (_lastSpokenLabel != '') {
-        _flutterTts.stop();
-        _lastSpokenLabel = '';
+      if (_lastSpokenLabels.isNotEmpty) {
+        // Jangan stop TTS paksa agar informasi obat terakhir selesai dibacakan
+        // Tapi kita reset state agar jika obat muncul lagi, bisa dibaca ulang
+        _lastSpokenLabels.clear();
       }
       return;
     }
 
-    // Ambil hasil dengan confidence tertinggi
-    results.sort((a, b) => (b['confidence'] as double).compareTo(a['confidence'] as double));
-    final bestResult = results.first;
-    final String label = bestResult['label'] as String;
-    final double confidence = bestResult['confidence'] as double;
-
-    // IMPROVEMENT: Tingkatkan ambang batas confidence karena model Anda sekarang lebih baik
     const double confidenceThreshold = 0.75;
-    const int cooldownSeconds = 5; // Jeda 5 detik sebelum mengulang nama obat yang sama
+    const int cooldownSeconds = 8;
 
-    if (confidence > confidenceThreshold &&
-        (label != _lastSpokenLabel ||
-            DateTime.now().difference(_lastSpokenTime).inSeconds > cooldownSeconds)) {
-      _lastSpokenLabel = label;
+    // 1. Filter hasil berdasarkan confidence
+    final highConfidenceResults = results
+        .where((r) => (r['confidence'] as double) > confidenceThreshold)
+        .toList();
+
+    if (highConfidenceResults.isEmpty) return;
+
+    // 2. Ambil nama label yang unik (menggunakan Set)
+    final Set<String> currentLabels = highConfidenceResults
+        .map((r) => r['label'] as String)
+        .toSet();
+
+    // PERBAIKAN 2: Memperbaiki logika cascade operator (..)
+    // Kita buat list dulu, sort, baru join secara terpisah agar tipe datanya benar (String)
+    final List<String> sortedLabels = currentLabels.toList()..sort();
+    final String currentLabelsString = sortedLabels.join(',');
+
+    // Lakukan hal yang sama untuk label sebelumnya untuk perbandingan
+    final List<String> sortedLastLabels = _lastSpokenLabels.toList()..sort();
+    final String lastLabelsString = sortedLastLabels.join(',');
+
+    if (currentLabelsString != lastLabelsString ||
+        DateTime.now().difference(_lastSpokenTime).inSeconds > cooldownSeconds) {
+
+      _lastSpokenLabels = currentLabels;
       _lastSpokenTime = DateTime.now();
-      _speakAndVibrate(label);
+      _speakAndVibrateMulti(sortedLabels);
     }
   }
 
-  Future<void> _speakAndVibrate(String label) async {
-    // Hentikan TTS yang sedang berjalan untuk menghindari tumpang tindih
+  Future<void> _speakAndVibrateMulti(List<String> labels) async {
+    // Stop suara sebelumnya agar tidak tumpang tindih
     await _flutterTts.stop();
 
-    final info = _drugInfo[label];
-    String textToSpeak = label; // Default jika info tidak ditemukan
+    // 1. Bangun Kalimat Lengkap
+    StringBuffer speechBuffer = StringBuffer();
 
-    if (info != null) {
-      textToSpeak = "Terdeteksi: $label. Fungsi: ${info['fungsi']}. Dosis: ${info['dosis']}";
+    // Header kalimat
+    if (labels.length == 1) {
+      speechBuffer.write("Terdeteksi: ${labels.first}. ");
+    } else {
+      String namesList = labels.join(', ');
+      speechBuffer.write("Terdeteksi ${labels.length} obat: $namesList. ");
     }
 
-    // Bergetar dahulu sebagai notifikasi cepat
+    // Body kalimat (Detail masing-masing obat)
+    for (String label in labels) {
+      final info = _drugInfo[label];
+      if (info != null) {
+        speechBuffer.write("Untuk $label: Fungsi: ${info['fungsi']}. Dosis: ${info['dosis']}. ");
+      }
+    }
+
+    String finalSpeech = speechBuffer.toString();
+
+    // 2. Eksekusi Getar
     if (await Vibration.hasVibrator()) {
       Vibration.vibrate(duration: 250);
     }
 
-    // Kemudian ucapkan informasinya
-    await _flutterTts.speak(textToSpeak);
+    // 3. Eksekusi Suara
+    await _flutterTts.speak(finalSpeech);
   }
 
   @override
@@ -175,7 +203,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     super.didChangeAppLifecycleState(state);
 
     if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
-      // Hentikan kamera saat aplikasi tidak aktif
       _cameraController?.stopImageStream().catchError((e) {
         debugPrint("Error stopping image stream: $e");
       });
@@ -183,7 +210,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         _isCameraInitialized = false;
       });
     } else if (state == AppLifecycleState.resumed) {
-      // Inisialisasi ulang kamera saat aplikasi kembali aktif
       if (_cameraController == null || !_cameraController!.value.isInitialized) {
         _initializeCamera();
       }
