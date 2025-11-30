@@ -64,14 +64,54 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     await _initializeCamera();
   }
 
+  // --- BAGIAN INI DIMODIFIKASI UNTUK SUARA LEBIH NATURAL ---
   Future<void> _initializeTts() async {
+    // 1. Paksa menggunakan Google TTS Engine (biasanya kualitasnya lebih baik)
+    await _flutterTts.setEngine("com.google.android.tts");
+
+    // 2. Set Bahasa
     await _flutterTts.setLanguage("id-ID");
-    await _flutterTts.setSpeechRate(0.5);
+
+    // 3. Atur Kecepatan & Nada agar tidak terlalu "Robot"
+    // 0.5 adalah default. 0.4 biasanya terdengar lebih tenang dan jelas.
+    await _flutterTts.setSpeechRate(0.4);
+    // 1.0 adalah normal. Turunkan sedikit ke 0.9 agar suara lebih berat/bulat (opsional)
     await _flutterTts.setPitch(1.0);
-    // PERBAIKAN 1: Menggunakan awaitSpeakCompletion alih-alih setAwaitOptions
+
+    // 4. Cari variasi suara terbaik (Opsional, mencoba mencari suara selain default)
+    try {
+      final voices = await _flutterTts.getVoices;
+      // Filter suara yang memiliki kode 'id-ID' (Bahasa Indonesia)
+      final indonesianVoices = List<Map>.from(voices).where((voice) {
+        return voice['locale'].toString().contains('id-ID');
+      }).toList();
+
+      if (indonesianVoices.isNotEmpty) {
+        // Log daftar suara yang ditemukan (bisa dilihat di Run tab)
+        for (var v in indonesianVoices) {
+          debugPrint("Suara ditemukan: ${v['name']}");
+        }
+
+        // Kita coba pilih suara yang mengandung kata "network" (biasanya kualitas tinggi online)
+        // atau pilih varian selain yang default jika ada.
+        // Jika tidak ketemu yang spesifik, dia akan tetap pakai default id-ID.
+        var bestVoice = indonesianVoices.firstWhere(
+              (v) => v['name'].toString().contains('network'),
+          orElse: () => indonesianVoices.last, // Ambil yang terakhir biasanya varian berbeda
+        );
+
+        await _flutterTts.setVoice({"name": bestVoice['name'], "locale": bestVoice['locale']});
+        debugPrint("Menggunakan suara: ${bestVoice['name']}");
+      }
+    } catch (e) {
+      debugPrint("Gagal mengatur variasi suara khusus: $e");
+    }
+
+    // 5. Tunggu sampai bicara selesai
     await _flutterTts.awaitSpeakCompletion(true);
-    debugPrint("TTS Initialized");
+    debugPrint("TTS Initialized with Enhanced Voice Settings");
   }
+  // ---------------------------------------------------------
 
   Future<void> _initializeCamera() async {
     final cameras = await availableCameras();
@@ -124,8 +164,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void _handleDetectionResults(List<Map<String, dynamic>>? results) {
     if (results == null || results.isEmpty) {
       if (_lastSpokenLabels.isNotEmpty) {
-        // Jangan stop TTS paksa agar informasi obat terakhir selesai dibacakan
-        // Tapi kita reset state agar jika obat muncul lagi, bisa dibaca ulang
         _lastSpokenLabels.clear();
       }
       return;
@@ -146,12 +184,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         .map((r) => r['label'] as String)
         .toSet();
 
-    // PERBAIKAN 2: Memperbaiki logika cascade operator (..)
-    // Kita buat list dulu, sort, baru join secara terpisah agar tipe datanya benar (String)
+    // Sort dan join
     final List<String> sortedLabels = currentLabels.toList()..sort();
     final String currentLabelsString = sortedLabels.join(',');
 
-    // Lakukan hal yang sama untuk label sebelumnya untuk perbandingan
     final List<String> sortedLastLabels = _lastSpokenLabels.toList()..sort();
     final String lastLabelsString = sortedLastLabels.join(',');
 
@@ -165,13 +201,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _speakAndVibrateMulti(List<String> labels) async {
-    // Stop suara sebelumnya agar tidak tumpang tindih
     await _flutterTts.stop();
 
-    // 1. Bangun Kalimat Lengkap
     StringBuffer speechBuffer = StringBuffer();
 
-    // Header kalimat
     if (labels.length == 1) {
       speechBuffer.write("Terdeteksi: ${labels.first}. ");
     } else {
@@ -179,7 +212,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       speechBuffer.write("Terdeteksi ${labels.length} obat: $namesList. ");
     }
 
-    // Body kalimat (Detail masing-masing obat)
     for (String label in labels) {
       final info = _drugInfo[label];
       if (info != null) {
@@ -189,12 +221,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
     String finalSpeech = speechBuffer.toString();
 
-    // 2. Eksekusi Getar
     if (await Vibration.hasVibrator()) {
       Vibration.vibrate(duration: 250);
     }
 
-    // 3. Eksekusi Suara
     await _flutterTts.speak(finalSpeech);
   }
 
